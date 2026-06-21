@@ -76,8 +76,6 @@ async def train_async(
     optimizer: "GradientOptimizer",
 ) -> None:
     """Async training with dedicated inference/backward GPU pools and queued pipeline."""
-    MAX_INFLIGHT = 50 * batch_size  # R1: cap in-flight rollouts (inferred + buffer + inferring)
-
     n_inf = max(1, len(gpus) // 2)
     inf_gpus, bwd_gpus = gpus[:n_inf], gpus[n_inf:] or [gpus[-1]]
 
@@ -92,14 +90,6 @@ async def train_async(
     inferring_lock = asyncio.Lock()
     infer_done = asyncio.Event()
 
-
-
-#####################################
-## start train_async helpers
-#####################################
-    def in_flight() -> int:
-        return inferring + inferred.qsize() + len(buffer)
-
     async def step_if_ready() -> bool:
         async with buf_lock:
             if len(buffer) < batch_size:
@@ -112,8 +102,6 @@ async def train_async(
     async def infer_worker(gpu: GPU) -> None:
         nonlocal inferring
         while True:
-            while in_flight() >= MAX_INFLIGHT:
-                await asyncio.sleep(0)
             try:
                 r = pending.get_nowait()
             except asyncio.QueueEmpty:
@@ -164,10 +152,6 @@ async def train_async(
     while len(buffer) >= batch_size:
         await step_if_ready()
     assert not buffer
-
-#####################################
-## end train_async helpers
-#####################################
 
 
 async def train_baseline(

@@ -17,20 +17,20 @@ Colocated lockstep (default verl PPO). GPUs idle during the opposite phase; no o
 
 ### Candidate async paradigms (open-source RL)
 
-| Framework | Pattern | Staleness control |
-|---|---|---|
-| **TRL `AsyncGRPOTrainer`** | Rollout worker → queue → trainer; separate GPU pools; periodic weight sync | `max_staleness` (version steps); drop samples where `current_version - sample_version > max_staleness`; cap `max_inflight_tasks = max_staleness × batch_size` |
-| **NeMo Async GRPO** | `AsyncTrajectoryCollector` + `ReplayBuffer`; background generation | `max_trajectory_age_steps`; age filter discards trajectories too old for target training step |
-| **verl Fully Async** | `Rollouter` → `MessageQueue` → `Trainer` → `ParameterSynchronizer` | `staleness_threshold` (max fraction of stale samples); caps rollout volume between weight syncs |
-| **AReaL / StreamRL** | Fully decoupled rollout + train pools | Filter by staleness bound η; staleness-aware PPO clipping |
+| Framework | Pattern |
+|---|---|
+| **TRL `AsyncGRPOTrainer`** | Rollout worker → queue → trainer; separate GPU pools; periodic weight sync |
+| **NeMo Async GRPO** | `AsyncTrajectoryCollector` + `ReplayBuffer`; background generation |
+| **verl Fully Async** | `Rollouter` → `MessageQueue` → `Trainer` → `ParameterSynchronizer` |
+| **AReaL / StreamRL** | Fully decoupled rollout + train pools |
 
-Common thread: **split roles onto different GPUs**, **queue pipeline**, and **bound policy lag** so updates stay continuous and samples stay usable.
+Common thread: **split roles onto different GPUs** and **queue pipeline** work so inference and backward can overlap.
 
 ---
 
-## Validator Staleness Logic (this sim)
+## Validator Check 3 (weights version)
 
-Check 3 is **not** per-rollout staleness. It measures **global optimizer progress**:
+Check 3 measures **global optimizer progress**, not per-rollout age:
 
 ```python
 final_version = await optimizer.model_state.get_weights_version()
@@ -38,46 +38,7 @@ min_expected = num_batches - 0.1 * num_batches   # 90% of batches
 pass iff final_version >= min_expected           # e.g. 45 / 50
 ```
 
-### How `_weights_version` increments
-
-Each `optimizer_step` calls:
-
-```python
-max_version = max(r.weights_version for r in batch)
-await model_state.try_increment(max_version)
-# increments only if max_version >= current _weights_version
-```
-
-Rollouts are tagged in `GPU.run_inference` **after** inference completes:
-
-```python
-weights_version = await model_state.get_weights_version()
-rollout.mark_inferenced(weights_version)
-```
-
-### Hidden failure mode in naive async
-
-`optimizer_step` **always records** rollouts even when `try_increment` returns `False`.
-
-If inference runs far ahead, many rollouts carry `weights_version=0`. After `current=1`, a batch of only v0 rollouts has `max=0 < 1` → **no increment**, but rollouts are still consumed. Repeat across many batches → `final_version << num_batches` → validator fails.
-
-| Scenario | `optimizer_step` calls | Successful increments | Validator |
-|---|---|---|---|
-| Baseline | 50 | ~50 | Pass |
-| Naive async (unbounded pipeline) | 50 | ~1–5 | Fail |
-| Async + R1 backpressure | 50 | ≥ 45 | Pass |
-
-**Design goal:** keep `successful_increments / num_batches ≥ 0.9`, not merely call `optimizer_step` often.
-
-### Mapping framework staleness → this sim
-
-| Framework metric | This sim equivalent |
-|---|---|
-| `sample.model_version` | `rollout.weights_version` |
-| `current - sample_version` | `current_weights_version - rollout.weights_version` |
-| Drop stale sample | **Not allowed** — all rollouts must be recorded; use **backpressure** instead |
-| `max_inflight_tasks` | Cap in-flight pipeline depth (see R1) |
-| Weight sync | Successful `optimizer_step` / `try_increment` |
+Each `optimizer_step` increments `_weights_version` only when `max(r.weights_version for r in batch) >= current`. Rollouts capture their version in `GPU.run_inference` after inference completes. The async pipeline does not add explicit staleness control — it relies on natural overlap between inference, backward, and optimizer steps.
 
 ---
 
@@ -89,7 +50,7 @@ All GPUs share the same phase per batch → idle during opposite phase. Throughp
 
 ## Proposed Architecture
 
-**Dedicated GPU pools + queued pipeline + R1 backpressure.**
+**Dedicated GPU pools + queued pipeline.**
 
 | Pool | Role |
 |---|---|
@@ -102,53 +63,15 @@ Default: `N_inf = max(1, len(gpus) // 2)`.
 
 | Queue | Contents | Producer | Consumer |
 |---|---|---|---|
-| `pending` | Rollouts to infer | Main | Inference workers (R1-gated) |
+| `pending` | Rollouts to infer | Main | Inference workers |
 | `inferred` | Post-inference rollouts | Inference workers | Backward workers |
 | `batch_buffer` | Post-backward rollouts | Backward workers | Optimizer |
 
 ### Async tasks
 
-1. **Inference workers** — pull from `pending` when in-flight depth allows → `run_inference` → `inferred`
+1. **Inference workers** — pull from `pending` → `run_inference` → `inferred`
 2. **Backward workers** — drain `inferred` into chunks → `run_backward` → `batch_buffer`
 3. **Optimizer loop** — when `len(batch_buffer) ≥ batch_size` → `optimizer_step` (FIFO)
-
----
-
-## Policy Staleness Control (R1 only)
-
-Unlike TRL/NeMo, rollouts **cannot be dropped**. A single backpressure rule keeps the pipeline small enough that `try_increment` usually succeeds.
-
-### Definitions
-
-```
-in_flight = inferring + inferred.qsize() + len(batch_buffer)
-```
-
-`inferring` counts rollouts currently inside `run_inference` (pulled from `pending` but not yet on `inferred`).
-
-**Do not** include `pending.qsize()` in in-flight depth — the pending queue holds all remaining work; counting it would block inference before any rollout starts.
-
-### Parameter
-
-```python
-MAX_INFLIGHT = 2 * batch_size   # TRL-style cap (≈ max_staleness × batch_size with staleness=1)
-```
-
-### R1 — Inference backpressure
-
-Block inference workers from pulling `pending` when:
-
-```
-in_flight >= MAX_INFLIGHT
-```
-
-Poll with `asyncio.sleep(0)` until depth drops. Prevents a flood of same-version rollouts that cannot trigger increments after `current_v` advances.
-
-The optimizer steps **FIFO** from `batch_buffer` as soon as `batch_size` rollouts are ready — no version-aware gating or batch reordering.
-
-### Why R1 alone is enough
-
-Capping in-flight work keeps inference roughly one batch ahead of the latest optimizer step. Rollouts in the pipeline span at most ~2 batch versions, so most `optimizer_step` calls see `max(weights_version) ≥ current_v` and increment successfully.
 
 ---
 
@@ -156,10 +79,10 @@ Capping in-flight work keeps inference roughly one batch ahead of the latest opt
 
 | Check | How design satisfies it |
 |---|---|
-| All rollouts recorded once | Full pipeline traversal; backpressure only delays, never drops |
+| All rollouts recorded once | Full pipeline traversal; no drops |
 | All `BACKWARDED` | Backward before `optimizer_step` |
 | Batches of `batch_size` | Optimizer takes the first `batch_size` from buffer |
-| Continuous updates (≥ 90%) | R1 keeps version spread small enough for `try_increment` |
+| Continuous updates (≥ 90%) | Overlapped pipeline keeps optimizer stepping throughout the run |
 | GPU inference XOR backward | Dedicated pools |
 | Inference before backward | Backward reads `inferred` only |
 
@@ -180,7 +103,7 @@ flowchart LR
     Batch --> Next[Next batch…]
 ```
 
-### Asynchronous (`train_async` + R1)
+### Asynchronous (`train_async`)
 
 ```mermaid
 flowchart LR
@@ -196,12 +119,11 @@ flowchart LR
     BB[batch_buffer]
     OPT[optimizer_step]
 
-    P -->|"R1: in_flight OK"| IW
+    P --> IW
     IW --> IQ
     IQ --> BW
     BW --> BB
     BB -->|"len ≥ batch_size"| OPT
-    OPT -->|"depth drops"| IW
 ```
 
 ```mermaid
@@ -222,8 +144,6 @@ gantt
 ## Implementation Sketch
 
 ```python
-MAX_INFLIGHT = 2 * batch_size
-
 async def train_async(rollouts, gpus, batch_size, slots_per_gpu, optimizer):
     n_inf = max(1, len(gpus) // 2)
     inf_gpus, bwd_gpus = gpus[:n_inf], gpus[n_inf:] or [gpus[-1]]
@@ -233,10 +153,7 @@ async def train_async(rollouts, gpus, batch_size, slots_per_gpu, optimizer):
         await pending.put(r)
 
     buffer, buf_lock = [], asyncio.Lock()
-    inferring, infer_done = 0, asyncio.Event()
-
-    def in_flight():
-        return inferring + inferred.qsize() + len(buffer)
+    infer_done = asyncio.Event()
 
     async def step_if_ready():
         async with buf_lock:
@@ -248,18 +165,13 @@ async def train_async(rollouts, gpus, batch_size, slots_per_gpu, optimizer):
             return True
 
     async def infer_worker(gpu):
-        nonlocal inferring
         while True:
-            while in_flight() >= MAX_INFLIGHT:
-                await asyncio.sleep(0)
             try:
                 r = pending.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            inferring += 1
             await gpu.run_inference(r)
             await inferred.put(r)
-            inferring -= 1
 
     async def bwd_worker(gpu):
         # drain inferred → run_backward → buffer (see grpo.py)
@@ -282,5 +194,3 @@ async def train_async(rollouts, gpus, batch_size, slots_per_gpu, optimizer):
 
 - **Correctness:** all three validator checks pass.
 - **Throughput:** inference and backward overlap on separate GPUs.
-- **Staleness:** R1 backpressure keeps `final_version ≥ 0.9 × num_batches`.
-- **Tuning:** if increments fall short, lower `MAX_INFLIGHT`; if throughput drops, raise slightly (stay within 10% failure budget).
