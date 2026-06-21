@@ -76,6 +76,7 @@ async def train_async(
     optimizer: "GradientOptimizer",
 ) -> None:
     """Async training with dedicated inference/backward GPU pools and queued pipeline."""
+    # 1:1 split — inference and backward have equal latency in this sim
     n_inf = max(1, len(gpus) // 2)
     inf_gpus, bwd_gpus = gpus[:n_inf], gpus[n_inf:] or [gpus[-1]]
 
@@ -89,6 +90,7 @@ async def train_async(
     infer_pool_done = asyncio.Event()
 
     async def step_if_ready() -> bool:
+        """Take the next FIFO batch from buffer and run optimizer_step if enough rollouts are ready."""
         batch: list[Rollout] | None = None
         async with buf_lock:
             if len(buffer) >= batch_size:
@@ -100,6 +102,7 @@ async def train_async(
         return True
 
     async def infer_worker(gpu: GPU) -> None:
+        """Stream inference waves on one GPU and push completed rollouts to inferred."""
         while True:
             wave: list[Rollout] = []
             while len(wave) < slots_per_gpu:
@@ -114,6 +117,7 @@ async def train_async(
                 await inferred.put(r)
 
     async def bwd_worker(gpu: GPU) -> None:
+        """Drain inferred into backward chunks on one GPU and append results to buffer."""
         while True:
             try:
                 first = inferred.get_nowait()
@@ -134,6 +138,7 @@ async def train_async(
                 pass
 
     async def optimizer_loop() -> None:
+        """Step whenever buffer has a full batch; exit once inference finishes and buffer is drained."""
         while True:
             while await step_if_ready():
                 pass
@@ -144,6 +149,7 @@ async def train_async(
             await asyncio.sleep(0)
 
     async def run_inference_pool() -> None:
+        """Run all inference workers and signal completion so backward/optimizer can shut down."""
         await asyncio.gather(*[infer_worker(g) for g in inf_gpus])
         infer_pool_done.set()
 
