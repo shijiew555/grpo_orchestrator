@@ -86,67 +86,66 @@ async def train_async(
 
     buffer: list[Rollout] = []
     buf_lock = asyncio.Lock()
-    inferring = 0
-    inferring_lock = asyncio.Lock()
-    infer_done = asyncio.Event()
+    infer_pool_done = asyncio.Event()
 
     async def step_if_ready() -> bool:
+        batch: list[Rollout] | None = None
         async with buf_lock:
-            if len(buffer) < batch_size:
-                return False
-            batch = buffer[:batch_size]
-            del buffer[:batch_size]
-            await optimizer.optimizer_step(batch)
-            return True
+            if len(buffer) >= batch_size:
+                batch = buffer[:batch_size]
+                del buffer[:batch_size]
+        if batch is None:
+            return False
+        await optimizer.optimizer_step(batch)
+        return True
 
     async def infer_worker(gpu: GPU) -> None:
-        nonlocal inferring
         while True:
-            try:
-                r = pending.get_nowait()
-            except asyncio.QueueEmpty:
+            wave: list[Rollout] = []
+            while len(wave) < slots_per_gpu:
+                try:
+                    wave.append(pending.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            if not wave:
                 return
-            async with inferring_lock:
-                inferring += 1
-            await gpu.run_inference(r)
-            await inferred.put(r)
-            async with inferring_lock:
-                inferring -= 1
+            await asyncio.gather(*(gpu.run_inference(r) for r in wave))
+            for r in wave:
+                await inferred.put(r)
 
     async def bwd_worker(gpu: GPU) -> None:
         while True:
-            chunk: list[Rollout] = []
+            try:
+                first = inferred.get_nowait()
+            except asyncio.QueueEmpty:
+                if infer_pool_done.is_set() and inferred.empty():
+                    return
+                first = await inferred.get()
+            chunk = [first]
             while len(chunk) < slots_per_gpu:
                 try:
                     chunk.append(inferred.get_nowait())
                 except asyncio.QueueEmpty:
                     break
-            if not chunk:
-                async with inferring_lock:
-                    still_inferring = inferring
-                if infer_done.is_set() and inferred.empty() and still_inferring == 0:
-                    return
-                try:
-                    chunk.append(await asyncio.wait_for(inferred.get(), timeout=0.01))
-                except asyncio.TimeoutError:
-                    continue
             await gpu.run_backward(chunk)
             async with buf_lock:
                 buffer.extend(chunk)
+            while await step_if_ready():
+                pass
 
     async def optimizer_loop() -> None:
         while True:
-            if await step_if_ready():
-                continue
-            async with inferring_lock:
-                still_inferring = inferring
-            if infer_done.is_set() and inferred.empty() and still_inferring == 0 and len(buffer) < batch_size:
-                return
+            while await step_if_ready():
+                pass
+            if infer_pool_done.is_set() and inferred.empty():
+                async with buf_lock:
+                    if len(buffer) < batch_size:
+                        return
             await asyncio.sleep(0)
 
     async def run_inference_pool() -> None:
         await asyncio.gather(*[infer_worker(g) for g in inf_gpus])
-        infer_done.set()
+        infer_pool_done.set()
 
     await asyncio.gather(run_inference_pool(), *[bwd_worker(g) for g in bwd_gpus], optimizer_loop())
     while len(buffer) >= batch_size:
