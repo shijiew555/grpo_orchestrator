@@ -75,11 +75,9 @@ async def train_async(
     slots_per_gpu: int,
     optimizer: "GradientOptimizer",
 ) -> None:
-    """Async training with some GPUS dedicated to inference and some to backward, using queues to pipeline work."""
-    MAX_ROLLOUT_STALENESS = 1
-    MAX_INFLIGHT = (MAX_ROLLOUT_STALENESS + 1) * batch_size
+    """Async training with dedicated inference/backward GPU pools and queued pipeline."""
+    MAX_INFLIGHT = 50 * batch_size  # R1: cap in-flight rollouts (inferred + buffer + inferring)
 
-    model_state = optimizer.model_state
     n_inf = max(1, len(gpus) // 2)
     inf_gpus, bwd_gpus = gpus[:n_inf], gpus[n_inf:] or [gpus[-1]]
 
@@ -90,70 +88,42 @@ async def train_async(
 
     buffer: list[Rollout] = []
     buf_lock = asyncio.Lock()
-    inflight_infer = 0
-    inflight_lock = asyncio.Lock()
+    inferring = 0
+    inferring_lock = asyncio.Lock()
     infer_done = asyncio.Event()
 
-    def pipeline_depth() -> int:
-        return inflight_infer + inferred.qsize() + len(buffer)
 
-    def select_batch(current_v: int) -> list[Rollout] | None:
-        if len(buffer) < batch_size:
-            return None
-        fresh = sorted((r for r in buffer if r.weights_version >= current_v), key=lambda r: r.weights_version)
-        if not fresh:
-            return None
-        anchor = fresh[0]
-        others = sorted((r for r in buffer if r is not anchor), key=lambda r: r.weights_version)
-        batch = others[: batch_size - 1] + [anchor]
-        if len(batch) < batch_size:
-            return None
-        return batch
 
-    async def has_steppable_batch() -> bool:
+#####################################
+## start train_async helpers
+#####################################
+    def in_flight() -> int:
+        return inferring + inferred.qsize() + len(buffer)
+
+    async def step_if_ready() -> bool:
         async with buf_lock:
             if len(buffer) < batch_size:
                 return False
-            current_v = await model_state.get_weights_version()
-            return select_batch(current_v) is not None
-
-    async def needs_fresh_rollouts() -> bool:
-        async with buf_lock:
-            if len(buffer) < batch_size:
-                return False
-            current_v = await model_state.get_weights_version()
-            return select_batch(current_v) is None
-
-    async def maybe_step() -> bool:
-        async with buf_lock:
-            current_v = await model_state.get_weights_version()
-            batch = select_batch(current_v)
-            if batch is None:
-                return False
-            for r in batch:
-                buffer.remove(r)
+            batch = buffer[:batch_size]
+            del buffer[:batch_size]
             await optimizer.optimizer_step(batch)
             return True
 
     async def infer_worker(gpu: GPU) -> None:
-        nonlocal inflight_infer
+        nonlocal inferring
         while True:
-            if await has_steppable_batch():
+            while in_flight() >= MAX_INFLIGHT:
                 await asyncio.sleep(0)
-                continue
-            if pipeline_depth() >= MAX_INFLIGHT and not await needs_fresh_rollouts():
-                await asyncio.sleep(0)
-                continue
             try:
                 r = pending.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            async with inflight_lock:
-                inflight_infer += 1
+            async with inferring_lock:
+                inferring += 1
             await gpu.run_inference(r)
             await inferred.put(r)
-            async with inflight_lock:
-                inflight_infer -= 1
+            async with inferring_lock:
+                inferring -= 1
 
     async def bwd_worker(gpu: GPU) -> None:
         while True:
@@ -164,17 +134,13 @@ async def train_async(
                 except asyncio.QueueEmpty:
                     break
             if not chunk:
-                async with inflight_lock:
-                    inf = inflight_infer
-                if infer_done.is_set() and inferred.empty() and inf == 0:
-                    break
+                async with inferring_lock:
+                    still_inferring = inferring
+                if infer_done.is_set() and inferred.empty() and still_inferring == 0:
+                    return
                 try:
                     chunk.append(await asyncio.wait_for(inferred.get(), timeout=0.01))
                 except asyncio.TimeoutError:
-                    async with inflight_lock:
-                        inf = inflight_infer
-                    if infer_done.is_set() and inferred.empty() and inf == 0:
-                        break
                     continue
             await gpu.run_backward(chunk)
             async with buf_lock:
@@ -182,27 +148,26 @@ async def train_async(
 
     async def optimizer_loop() -> None:
         while True:
-            if await maybe_step():
+            if await step_if_ready():
                 continue
-            async with inflight_lock:
-                inf = inflight_infer
-            if infer_done.is_set() and inferred.empty() and inf == 0 and len(buffer) < batch_size:
-                break
+            async with inferring_lock:
+                still_inferring = inferring
+            if infer_done.is_set() and inferred.empty() and still_inferring == 0 and len(buffer) < batch_size:
+                return
             await asyncio.sleep(0)
 
-    async def mark_infer_done() -> None:
+    async def run_inference_pool() -> None:
         await asyncio.gather(*[infer_worker(g) for g in inf_gpus])
         infer_done.set()
 
-    await asyncio.gather(
-        mark_infer_done(),
-        *[bwd_worker(g) for g in bwd_gpus],
-        optimizer_loop(),
-    )
+    await asyncio.gather(run_inference_pool(), *[bwd_worker(g) for g in bwd_gpus], optimizer_loop())
     while len(buffer) >= batch_size:
-        if not await maybe_step():
-            break
+        await step_if_ready()
     assert not buffer
+
+#####################################
+## end train_async helpers
+#####################################
 
 
 async def train_baseline(
