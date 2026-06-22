@@ -79,9 +79,8 @@ async def train_async(
     # 1:1 split — inference and backward have equal latency in this sim
     n_inf = max(1, len(gpus) // 2)
     inf_gpus, bwd_gpus = gpus[:n_inf], gpus[n_inf:] or [gpus[-1]]
-
     pending: asyncio.Queue[Rollout] = asyncio.Queue()
-    inferred: asyncio.Queue[Rollout] = asyncio.Queue()
+    inferred: asyncio.Queue[Rollout | None] = asyncio.Queue()
     for r in rollouts:
         pending.put_nowait(r)
 
@@ -106,68 +105,54 @@ async def train_async(
         while await step_if_ready():
             pass
 
-    async def take_inferred() -> Rollout | None:
-        """Return the next inferred rollout, or None once inference is done and the queue is empty."""
-        try:
-            return inferred.get_nowait()
-        except asyncio.QueueEmpty:
-            pass
-        if infer_pool_done.is_set() and inferred.empty():
-            return None
-        get_task = asyncio.create_task(inferred.get())
-        done_task = asyncio.create_task(infer_pool_done.wait())
-        finished, pending_tasks = await asyncio.wait(
-            {get_task, done_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending_tasks:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        if get_task in finished:
-            return get_task.result()
-        try:
-            return inferred.get_nowait()
-        except asyncio.QueueEmpty:
-            return None
-
     async def infer_worker(gpu: GPU) -> None:
-        """Keep GPU inference slots full and push each rollout to inferred as it completes."""
-        in_flight: set[asyncio.Task[None]] = set()
+        """Fixed slot workers; semaphore mirrors streaming in_flight backpressure."""
+        work: asyncio.Queue[Rollout | None] = asyncio.Queue()
+        slots_open = asyncio.Semaphore(slots_per_gpu)
 
-        async def run_one(rollout: Rollout) -> None:
-            await gpu.run_inference(rollout)
-            inferred.put_nowait(rollout)
+        async def slot_task() -> None:
+            while True:
+                rollout = await work.get()
+                if rollout is None:
+                    return
+                try:
+                    await gpu.run_inference(rollout)
+                    inferred.put_nowait(rollout)
+                finally:
+                    slots_open.release()
 
-        while True:
-            while len(in_flight) < slots_per_gpu:
+        slots = [asyncio.create_task(slot_task()) for _ in range(slots_per_gpu)]
+        try:
+            while True:
                 try:
                     rollout = pending.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                in_flight.add(asyncio.create_task(run_one(rollout)))
-
-            if not in_flight:
-                return
-
-            done, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+                await slots_open.acquire()
+                work.put_nowait(rollout)
+        finally:
+            for _ in range(slots_per_gpu):
+                await slots_open.acquire()
+            for _ in range(slots_per_gpu):
+                work.put_nowait(None)
+            await asyncio.gather(*slots)
 
     async def bwd_worker(gpu: GPU) -> None:
         """Drain inferred into backward chunks on one GPU and append results to buffer."""
         while True:
-            first = await take_inferred()
+            first = await inferred.get()
             if first is None:
                 return
             chunk = [first]
             while len(chunk) < slots_per_gpu:
                 try:
-                    chunk.append(inferred.get_nowait())
+                    item = inferred.get_nowait()
                 except asyncio.QueueEmpty:
                     break
+                if item is None:
+                    inferred.put_nowait(None)
+                    break
+                chunk.append(item)
             await gpu.run_backward(chunk)
             async with buf_lock:
                 buffer.extend(chunk)
@@ -182,6 +167,9 @@ async def train_async(
                 async with buf_lock:
                     if len(buffer) < batch_size:
                         return
+            async with buf_lock:
+                if len(buffer) >= batch_size:
+                    continue
             if not buffer_ready.is_set():
                 await buffer_ready.wait()
             buffer_ready.clear()
@@ -190,6 +178,8 @@ async def train_async(
         """Run all inference workers and signal completion so backward/optimizer can shut down."""
         await asyncio.gather(*[infer_worker(g) for g in inf_gpus])
         infer_pool_done.set()
+        for _ in bwd_gpus:
+            inferred.put_nowait(None)
         buffer_ready.set()
 
     await asyncio.gather(run_inference_pool(), *[bwd_worker(g) for g in bwd_gpus], optimizer_loop())
