@@ -83,11 +83,12 @@ async def train_async(
     pending: asyncio.Queue[Rollout] = asyncio.Queue()
     inferred: asyncio.Queue[Rollout] = asyncio.Queue()
     for r in rollouts:
-        await pending.put(r)
+        pending.put_nowait(r)
 
     buffer: list[Rollout] = []
     buf_lock = asyncio.Lock()
     infer_pool_done = asyncio.Event()
+    buffer_ready = asyncio.Event()
 
     async def step_if_ready() -> bool:
         """Take the next FIFO batch from buffer and run optimizer_step if enough rollouts are ready."""
@@ -101,30 +102,66 @@ async def train_async(
         await optimizer.optimizer_step(batch)
         return True
 
+    async def drain_steps() -> None:
+        while await step_if_ready():
+            pass
+
+    async def take_inferred() -> Rollout | None:
+        """Return the next inferred rollout, or None once inference is done and the queue is empty."""
+        try:
+            return inferred.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        if infer_pool_done.is_set() and inferred.empty():
+            return None
+        get_task = asyncio.create_task(inferred.get())
+        done_task = asyncio.create_task(infer_pool_done.wait())
+        finished, pending_tasks = await asyncio.wait(
+            {get_task, done_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending_tasks:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        if get_task in finished:
+            return get_task.result()
+        try:
+            return inferred.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
     async def infer_worker(gpu: GPU) -> None:
-        """Stream inference waves on one GPU and push completed rollouts to inferred."""
+        """Keep GPU inference slots full and push each rollout to inferred as it completes."""
+        in_flight: set[asyncio.Task[None]] = set()
+
+        async def run_one(rollout: Rollout) -> None:
+            await gpu.run_inference(rollout)
+            inferred.put_nowait(rollout)
+
         while True:
-            wave: list[Rollout] = []
-            while len(wave) < slots_per_gpu:
+            while len(in_flight) < slots_per_gpu:
                 try:
-                    wave.append(pending.get_nowait())
+                    rollout = pending.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-            if not wave:
+                in_flight.add(asyncio.create_task(run_one(rollout)))
+
+            if not in_flight:
                 return
-            await asyncio.gather(*(gpu.run_inference(r) for r in wave))
-            for r in wave:
-                await inferred.put(r)
+
+            done, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
 
     async def bwd_worker(gpu: GPU) -> None:
         """Drain inferred into backward chunks on one GPU and append results to buffer."""
         while True:
-            try:
-                first = inferred.get_nowait()
-            except asyncio.QueueEmpty:
-                if infer_pool_done.is_set() and inferred.empty():
-                    return
-                first = await inferred.get()
+            first = await take_inferred()
+            if first is None:
+                return
             chunk = [first]
             while len(chunk) < slots_per_gpu:
                 try:
@@ -134,29 +171,31 @@ async def train_async(
             await gpu.run_backward(chunk)
             async with buf_lock:
                 buffer.extend(chunk)
-            while await step_if_ready():
-                pass
+            buffer_ready.set()
+            await drain_steps()
 
     async def optimizer_loop() -> None:
         """Step whenever buffer has a full batch; exit once inference finishes and buffer is drained."""
         while True:
-            while await step_if_ready():
-                pass
+            await drain_steps()
             if infer_pool_done.is_set() and inferred.empty():
                 async with buf_lock:
                     if len(buffer) < batch_size:
                         return
-            await asyncio.sleep(0)
+            if not buffer_ready.is_set():
+                await buffer_ready.wait()
+            buffer_ready.clear()
 
     async def run_inference_pool() -> None:
         """Run all inference workers and signal completion so backward/optimizer can shut down."""
         await asyncio.gather(*[infer_worker(g) for g in inf_gpus])
         infer_pool_done.set()
+        buffer_ready.set()
 
     await asyncio.gather(run_inference_pool(), *[bwd_worker(g) for g in bwd_gpus], optimizer_loop())
-    while len(buffer) >= batch_size:
-        await step_if_ready()
-    assert not buffer
+    await drain_steps()
+    async with buf_lock:
+        assert not buffer
 
 
 async def train_baseline(
